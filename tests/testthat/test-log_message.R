@@ -7,7 +7,31 @@ test_that("log_message success produces message", {
 })
 
 test_that("log_message warning produces message", {
-  expect_message(log_message("test warning", message_type = "warning"))
+  expect_warning(
+    expect_message(log_message("Test warning", message_type = "warning")),
+    "Test warning"
+  )
+})
+
+test_that("quiet log_message still signals one warning without a formatted message", {
+  old <- options("log_message.verbose")
+  on.exit(options(old), add = TRUE)
+  for (quiet in c("argument", "option")) {
+    options(log_message.verbose = quiet == "argument")
+    args <- list("Test {.arg value}", message_type = "warning")
+    if (quiet == "argument") {
+      args$verbose <- FALSE
+    }
+    warnings <- character()
+    expect_no_message(withCallingHandlers(
+      do.call(log_message, args),
+      warning = function(w) {
+        warnings <<- c(warnings, conditionMessage(w))
+        invokeRestart("muffleWarning")
+      }
+    ))
+    expect_identical(warnings, "Test `value`")
+  }
 })
 
 test_that("log_message error throws error", {
@@ -72,8 +96,8 @@ test_that("log_message captures expression output and returns value", {
   expect_equal(result, 42)
 })
 
-test_that("log_message captures expression messages and warnings", {
-  expect_no_warning(
+test_that("log_message captures expression messages and preserves warning conditions", {
+  expect_warning(
     expect_message(
       result <- log_message(
         expr = {
@@ -85,14 +109,15 @@ test_that("log_message captures expression messages and warnings", {
         timestamp = FALSE
       ),
       "Create a CellChat object"
-    )
+    ),
+    "Potential issue"
   )
 
   expect_equal(result, "ok")
 })
 
 test_that("log_message captures cat output without trailing newline", {
-  expect_no_warning(
+  expect_warning(
     expect_message(
       result <- log_message(
         expr = {
@@ -106,26 +131,30 @@ test_that("log_message captures cat output without trailing newline", {
         message_type = "running"
       ),
       "This is standard output"
-    )
+    ),
+    "This is a warning"
   )
 
   expect_equal(result, 2)
 })
 
 test_that("log_message preserves output order for cat without trailing newline", {
-  captured <- capture.output(
-    result <- log_message(
-      expr = {
-        cat("This is standard output")
-        message("This is a message")
-        warning("This is a warning")
-        2
-      },
-      cli_model = FALSE,
-      timestamp = FALSE,
-      message_type = "running"
+  expect_warning(
+    captured <- capture.output(
+      result <- log_message(
+        expr = {
+          cat("This is standard output")
+          message("This is a message")
+          warning("This is a warning")
+          2
+        },
+        cli_model = FALSE,
+        timestamp = FALSE,
+        message_type = "running"
+      ),
+      type = "message"
     ),
-    type = "message"
+    "This is a warning"
   )
 
   expect_equal(
@@ -139,7 +168,7 @@ test_that("log_message preserves output order for cat without trailing newline",
   expect_equal(result, 2)
 })
 
-test_that("log_message evaluates expr silently when verbose is FALSE", {
+test_that("log_message evaluates expr silently when verbose is FALSE but preserves warnings", {
   expect_silent(
     result <- log_message(
       expr = {
@@ -154,6 +183,19 @@ test_that("log_message evaluates expr silently when verbose is FALSE", {
   )
 
   expect_equal(result, 7)
+
+  expect_no_message(
+    expect_warning(
+      log_message(
+        expr = {
+          warning("quiet expr warning")
+          1
+        },
+        verbose = FALSE
+      ),
+      "quiet expr warning"
+    )
+  )
 })
 
 test_that("log_message remaps cli alerts captured from expr", {
@@ -255,6 +297,14 @@ test_that("local_verbose sets log_message.verbose and restores it", {
   expect_true(get_verbose())
 })
 
+test_that("get_verbose warns on invalid global option without mutating options", {
+  old <- options(log_message.verbose = "invalid")
+  on.exit(options(old), add = TRUE)
+  expect_warning(val <- get_verbose(), "log_message.verbose")
+  expect_true(val)
+  expect_identical(getOption("log_message.verbose"), "invalid")
+})
+
 test_that("get_verbose gives explicit argument precedence over global option", {
   old <- options(log_message.verbose = FALSE)
   on.exit(options(old))
@@ -295,4 +345,28 @@ test_that("parse_inline_expressions handles arithmetic", {
   y <- 10
   result <- parse_inline_expressions("{.pkg {x + y}}")
   expect_true(grepl("15", result))
+})
+
+test_that("log_message preserves original warning condition class and literal braces", {
+  custom_warn <- structure(
+    list(message = "literal {1 + 1} warning", call = NULL, extra = 42L),
+    class = c("custom_test_warning", "warning", "condition")
+  )
+  caught <- NULL
+  withCallingHandlers(
+    log_message(
+      expr = {
+        warning(custom_warn)
+        "ok"
+      },
+      verbose = FALSE
+    ),
+    warning = function(w) {
+      caught <<- w
+      invokeRestart("muffleWarning")
+    }
+  )
+  expect_s3_class(caught, "custom_test_warning")
+  expect_identical(caught$extra, 42L)
+  expect_identical(conditionMessage(caught), "literal {1 + 1} warning")
 })

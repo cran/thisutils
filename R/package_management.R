@@ -23,14 +23,17 @@
 #' Default is `FALSE`.
 #' @param cores Number of workers used by [pak::pkg_install()]. Use `NULL`
 #' (the default) to let pak select its worker count automatically.
+#' @param strict Whether to stop with an error naming the packages that are
+#' still unavailable after the check (and installation, when `install = TRUE`).
+#' Use it before code that needs the packages. Default is `FALSE`.
+#' @return Named list of logical values indicating package availability.
+#'
 #' @details GitHub packages are normally installed with `pak`. If `pak` cannot
 #' parse a GitHub package's `DESCRIPTION` file, `check_r()` retries that package
 #' with the optional `remotes` package. This preserves the fast dependency
 #' resolution path while supporting legacy repositories with malformed metadata.
 #' When `PKG_SUBPROCESS_TIMEOUT` is unset, the pak subprocess startup window is
 #' temporarily increased to 30 seconds and restored before returning.
-#'
-#' @return Package installation status.
 #'
 #' @export
 check_r <- function(
@@ -42,13 +45,21 @@ check_r <- function(
   timeout = Inf,
   load = FALSE,
   cores = NULL,
-  verbose = TRUE
+  verbose = TRUE,
+  strict = FALSE
 ) {
-  if (!is.logical(install) || length(install) != 1L || is.na(install)) {
-    stop("`install` must be TRUE or FALSE", call. = FALSE)
-  }
-  if (!is.numeric(timeout) || length(timeout) != 1L || is.na(timeout) || timeout <= 0) {
-    stop("`timeout` must be one positive number or Inf", call. = FALSE)
+  validate_logical_scalar(install, "install")
+  validate_logical_scalar(strict, "strict")
+  if (
+    !is.numeric(timeout) ||
+      length(timeout) != 1L ||
+      is.na(timeout) ||
+      timeout <= 0
+  ) {
+    log_message(
+      "{.arg timeout} must be one positive number or Inf",
+      message_type = "error"
+    )
   }
   packages <- as.character(packages)
   pak_subprocess_timeout <- Sys.getenv(
@@ -97,39 +108,52 @@ check_r <- function(
   unique_names <- unique(package_names)
   package_info <- lapply(unique_names, function(pkg_name) {
     matches <- package_info[package_names == pkg_name]
-    remote <- vapply(matches, function(info) grepl("/", info$package), logical(1))
+    remote <- vapply(
+      matches,
+      function(info) grepl("/", info$package),
+      logical(1)
+    )
     remote_index <- which(remote)
     matches[[if (length(remote_index) > 0L) remote_index[[1]] else 1L]]
   })
   names(package_info) <- unique_names
 
   if (!is.null(cores)) {
-    cores <- suppressWarnings(as.integer(cores[[1]]))
-    if (is.na(cores) || cores < 1L) {
-      stop("`cores` must be a positive integer or NULL.", call. = FALSE)
-    }
-    old_options <- options(Ncpus = cores)
+    old_options <- options(Ncpus = detect_cores(max_threads = cores))
     on.exit(options(old_options), add = TRUE)
   }
 
-  needs_install <- vapply(package_info, function(info) {
-    check_pkg <- check_pkg_status(
-      info$name,
-      version = info$version,
-      lib = search_libs
-    )
+  needs_install <- vapply(
+    package_info,
+    function(info) {
+      check_pkg <- check_pkg_status(
+        info$name,
+        version = info$version,
+        lib = search_libs
+      )
 
-    force_update <- FALSE
-    if (check_pkg && !is.null(info$version)) {
-      current_version <- utils::packageVersion(info$name, lib.loc = search_libs)
-      force_update <- current_version < package_version(info$version)
-    }
-    remote_matches <- check_pkg && check_r_remote_status(info, lib = search_libs)
-    !check_pkg || !remote_matches || force_update || isTRUE(force)
-  }, logical(1))
+      force_update <- FALSE
+      if (check_pkg && !is.null(info$version)) {
+        current_version <- utils::packageVersion(
+          info$name,
+          lib.loc = search_libs
+        )
+        force_update <- current_version < package_version(info$version)
+      }
+      remote_matches <- check_pkg &&
+        check_r_remote_status(info, lib = search_libs)
+      !check_pkg || !remote_matches || force_update || isTRUE(force)
+    },
+    logical(1)
+  )
 
   error_details <- list()
-  packages_to_install <- vapply(package_info[needs_install], `[[`, character(1), "package")
+  packages_to_install <- vapply(
+    package_info[needs_install],
+    `[[`,
+    character(1),
+    "package"
+  )
   package_names_to_install <- names(package_info)[needs_install]
   if (length(packages_to_install) > 0L && !isTRUE(install)) {
     for (index in seq_along(packages_to_install)) {
@@ -158,10 +182,20 @@ check_r <- function(
     }
     install_packages <- function(pkgs) {
       if (isTRUE(verbose)) {
-        pak::pkg_install(pkgs, lib = lib, ask = FALSE, dependencies = dependencies)
+        pak::pkg_install(
+          pkgs,
+          lib = lib,
+          ask = FALSE,
+          dependencies = dependencies
+        )
       } else {
         invisible(suppressMessages(
-          pak::pkg_install(pkgs, lib = lib, ask = FALSE, dependencies = dependencies)
+          pak::pkg_install(
+            pkgs,
+            lib = lib,
+            ask = FALSE,
+            dependencies = dependencies
+          )
         ))
       }
     }
@@ -172,8 +206,11 @@ check_r <- function(
     }
     if (is.finite(timeout) || inherits(install_error, "error")) {
       log_message(
-        if (is.finite(timeout)) "Installing packages individually with a timeout." else "Batch installation failed; retrying packages individually.",
-        message_type = "warning",
+        if (is.finite(timeout)) {
+          "Installing packages individually with a timeout"
+        } else {
+          "Batch installation failed; retrying packages individually"
+        },
         verbose = verbose
       )
       for (index in seq_along(packages_to_install)) {
@@ -228,10 +265,27 @@ check_r <- function(
   success <- sapply(status_list, isTRUE)
   failed <- names(status_list)[!success]
 
+  if (isTRUE(strict) && length(failed) > 0) {
+    requested <- vapply(package_info[failed], `[[`, character(1), "package")
+    log_message(
+      "Required package{?s} {.pkg {failed}} {?is/are} not available",
+      if (isTRUE(install)) " and could not be installed" else "",
+      ". Install with {.code thisutils::check_r(c(",
+      paste0("\"", requested, "\"", collapse = ", "),
+      "))}",
+      message_type = "error"
+    )
+  }
+
   if (length(failed) > 0) {
     for (pkg_name in failed) {
       err <- error_details[[pkg_name]]
-      if (!is.null(err)) {
+      if (!isTRUE(install)) {
+        log_message(
+          "Package unavailable: {.pkg {pkg_name}}. {.val {err}}",
+          verbose = verbose
+        )
+      } else if (!is.null(err)) {
         log_message(
           "Failed to install: {.pkg {pkg_name}}. Error: {.val {err}}",
           message_type = "warning",
@@ -290,7 +344,12 @@ check_r_remote_status <- function(info, lib = .libPaths()) {
     x <- sub("^github::", "", x, ignore.case = TRUE)
     tolower(sub("\\.git$", "", sub("@.*$", "", x)))
   }
-  if (!identical(normalize_remote(installed_remote), normalize_remote(info$remote))) {
+  if (
+    !identical(
+      normalize_remote(installed_remote),
+      normalize_remote(info$remote)
+    )
+  ) {
     return(FALSE)
   }
   if (is.null(info$ref) || !nzchar(info$ref)) {
@@ -300,7 +359,9 @@ check_r_remote_status <- function(info, lib = .libPaths()) {
     description[c("RemoteRef", "RemoteSha")],
     use.names = FALSE
   )
-  installed_refs <- installed_refs[!is.na(installed_refs) & nzchar(installed_refs)]
+  installed_refs <- installed_refs[
+    !is.na(installed_refs) & nzchar(installed_refs)
+  ]
   any(installed_refs == info$ref | startsWith(installed_refs, info$ref))
 }
 
@@ -316,18 +377,18 @@ check_r_try_remotes_fallback <- function(
     cli::ansi_strip(rlang::cnd_message(error, inherit = TRUE)),
     error = function(...) cli::ansi_strip(conditionMessage(error))
   )
-  needs_fallback <- grepl("/", pkg, fixed = TRUE) && grepl(
-    "(can't|cannot) parse DESCRIPTION|duplicate DESCRIPTION fields",
-    error_message,
-    ignore.case = TRUE
-  )
+  needs_fallback <- grepl("/", pkg, fixed = TRUE) &&
+    grepl(
+      "(can't|cannot) parse DESCRIPTION|duplicate DESCRIPTION fields",
+      error_message,
+      ignore.case = TRUE
+    )
   if (!needs_fallback) {
     return(error)
   }
-  if (!requireNamespace("remotes", quietly = TRUE)) {
+  if (!nzchar(system.file(package = "remotes"))) {
     log_message(
-      "Cannot retry {.pkg {pkg}} because the optional {.pkg remotes} package is not installed; the original installation failure is retained.",
-      message_type = "warning",
+      "Cannot retry {.pkg {pkg}} because the optional {.pkg remotes} package is not installed; the original installation failure is retained",
       verbose = verbose
     )
     return(error)
@@ -335,14 +396,17 @@ check_r_try_remotes_fallback <- function(
   remote_parts <- strsplit(pkg, "@", fixed = TRUE)[[1]]
   repo <- remote_parts[[1]]
   ref <- if (length(remote_parts) > 1L) remote_parts[[2]] else "HEAD"
-  log_message(
-    "Retrying {.pkg {pkg}} with remotes because pak could not parse its DESCRIPTION file.",
-    message_type = "warning",
-    verbose = verbose
-  )
   fallback_error <- tryCatch(
     {
-      remotes::install_github(
+      install_github_fn <- get_namespace_fun("remotes", "install_github")
+      if (!is.function(install_github_fn)) {
+        return(error)
+      }
+      log_message(
+        "Retrying {.pkg {pkg}} with {.pkg remotes} because {.pkg pak} could not parse its {.file DESCRIPTION} file",
+        verbose = verbose
+      )
+      install_github_fn(
         repo = repo,
         ref = ref,
         lib = lib,
@@ -407,7 +471,9 @@ check_r_run_install <- function(
     output <- process$read_output_lines()
     errors <- process$read_error_lines()
     if (isTRUE(verbose)) {
-      if (length(output) > 0L) writeLines(output)
+      if (length(output) > 0L) {
+        writeLines(output)
+      }
       if (length(errors) > 0L) writeLines(errors, con = stderr())
     }
   }
@@ -416,9 +482,16 @@ check_r_run_install <- function(
   while (isTRUE(process$is_alive())) {
     wait_ms <- 100L
     if (is.finite(timeout)) {
-      elapsed_ms <- as.numeric(difftime(Sys.time(), started_at, units = "secs")) * 1000
+      elapsed_ms <- as.numeric(difftime(
+        Sys.time(),
+        started_at,
+        units = "secs"
+      )) *
+        1000
       remaining_ms <- ceiling(timeout * 1000 - elapsed_ms)
-      if (remaining_ms <= 0) break
+      if (remaining_ms <= 0) {
+        break
+      }
       wait_ms <- as.integer(min(wait_ms, remaining_ms))
     }
     process$wait(timeout = wait_ms)
@@ -428,9 +501,9 @@ check_r_run_install <- function(
   drain_output()
   if (isTRUE(process$is_alive())) {
     process$kill_tree()
-    stop(
-      sprintf("Package installation timed out after %s seconds: %s", format(timeout), pkg),
-      call. = FALSE
+    log_message(
+      "Package installation timed out after {.val {format(timeout)}} seconds: {.pkg {pkg}}",
+      message_type = "error"
     )
   }
   process$get_result()
@@ -478,6 +551,8 @@ load_packages <- function(pkgs, lib = .libPaths(), verbose = TRUE) {
 #' @param packages Package to be removed.
 #' @param lib The location of the library directories where to remove the packages.
 #'
+#' @return Named list of logical values indicating whether each package is absent after removal.
+#'
 #' @export
 remove_r <- function(
   packages,
@@ -510,7 +585,7 @@ remove_r <- function(
     } else {
       log_message(
         "{.pkg {pkg}} is not installed, skipping removal",
-        message_type = "warning",
+        message_type = "info",
         verbose = verbose
       )
       status_list[[pkg]] <- TRUE
